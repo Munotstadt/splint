@@ -269,6 +269,7 @@
   <button data-view="performance">Performance Overview</button>
   <button data-view="prices">Prices</button>
   <button data-view="valuation">Valuation</button>
+  <button data-view="timeline">Timeline</button>
   <button data-view="data">Data Management</button>
 </nav>
 
@@ -643,6 +644,24 @@
             <th class="num">P vs. VS</th>
           </tr>
         </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ============ TIMELINE ============ -->
+  <section id="view-timeline" class="view">
+    <div class="section-title">
+      <h2>Timeline</h2>
+      <span class="hint">Currently held positions by month of their mean exit window (release + average of min/max horizon)</span>
+    </div>
+    <div class="grid cols-4" id="tl-kpis"></div>
+    <div class="section-title"><h2>Market Value &amp; Splints by Mean Exit Month</h2><span class="hint">Bars: market value · Line: # Splints · hover for details</span></div>
+    <div class="card" id="tl-chart-card" style="padding:18px 18px 10px;"></div>
+    <div class="section-title"><h2>Held Positions by Mean Exit Month</h2><span class="hint" id="tl-table-hint"></span></div>
+    <div class="table-wrap">
+      <table id="tl-table">
+        <thead><tr><th>Mean exit</th><th class="num"># Assets</th><th class="num"># Splints</th><th class="num">Market Value</th><th class="num">Cumulative Value</th><th class="num">Cumulative Splints</th><th>Assets</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -2296,6 +2315,117 @@ document.getElementById('val-input-value').addEventListener('input', updateValua
 document.getElementById('val-submit-btn').addEventListener('click', submitValuation);
 document.getElementById('val-input-date').value = todayISO();
 
+// ---------------------------------------------------------------- RENDER: TIMELINE --
+// Mean exit window = release date + average of min/max investment horizon (years, month-rounded).
+function computeMeanExitMonth(assetId){
+  const m = DB.master[assetId];
+  if (!m || !m.releaseDate) return null;
+  const minH = parseFloat(m.minHorizon), maxH = parseFloat(m.maxHorizon);
+  if (isNaN(minH) || isNaN(maxH)) return null;
+  const d = new Date(m.releaseDate+'T00:00:00');
+  if (isNaN(d)) return null;
+  d.setMonth(d.getMonth() + Math.round((minH+maxH)/2*12));
+  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0');
+}
+function monthAdd(m, n){
+  const [y,mo] = m.split('-').map(Number);
+  const d = new Date(y, mo-1+n, 1);
+  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0');
+}
+function computeTimelineData(){
+  const byMonth = {}; let noWindow = {count:0, value:0, splints:0};
+  allAssetIds().forEach(id => {
+    const pos = computeOpenPosition(id);
+    if (pos.qty <= 0.0001) return;
+    const cp = currentPricePerSplint(id);
+    const value = cp.price === null ? pos.costBasis : pos.qty * cp.price;
+    const mo = computeMeanExitMonth(id);
+    if (!mo){ noWindow.count++; noWindow.value += value; noWindow.splints += pos.qty; return; }
+    if (!byMonth[mo]) byMonth[mo] = {month: mo, value:0, splints:0, assets:[]};
+    byMonth[mo].value += value; byMonth[mo].splints += pos.qty;
+    byMonth[mo].assets.push({id, name: assetName(id), value, splints: pos.qty});
+  });
+  const keys = Object.keys(byMonth).sort();
+  const nowM = todayISO().slice(0,7);
+  let rows = [];
+  if (keys.length){
+    const first = keys[0] < nowM ? keys[0] : nowM;
+    const last = keys[keys.length-1];
+    for (let m = first; m <= last; m = monthAdd(m,1)){
+      rows.push(byMonth[m] || {month:m, value:0, splints:0, assets:[]});
+    }
+  }
+  let cv = 0, cs = 0;
+  rows.forEach(r => { cv += r.value; cs += r.splints; r.cumValue = cv; r.cumSplints = cs; });
+  return {rows, noWindow, nowM};
+}
+function svgTimelineChart(rows, nowM){
+  if (!rows.length) return `<div class="empty-state" style="border:none;padding:30px;">No held positions with a mean exit window.</div>`;
+  const w = 960, h = 340, padL = 70, padR = 56, padT = 20, padB = 44;
+  const iw = w-padL-padR, ih = h-padT-padB;
+  const maxV = Math.max(...rows.map(r=>r.value), 1), maxS = Math.max(...rows.map(r=>r.splints), 1);
+  const slot = iw/rows.length, bw = Math.max(2, slot*0.7);
+  const xc = i => padL + slot*i + slot/2;
+  const yv = v => padT + ih - v/maxV*ih;
+  const ys = v => padT + ih - v/maxS*ih;
+  let grid='';
+  for (let i=0;i<=4;i++){
+    const yy = padT + ih - ih*i/4;
+    grid += `<line x1="${padL}" y1="${yy.toFixed(1)}" x2="${w-padR}" y2="${yy.toFixed(1)}" stroke="#eceef0"/>`;
+    grid += `<text x="${padL-8}" y="${(yy+3).toFixed(1)}" text-anchor="end" class="chart-tooltip-label">${fmtNum(maxV*i/4,0)}</text>`;
+    grid += `<text x="${w-padR+8}" y="${(yy+3).toFixed(1)}" text-anchor="start" class="chart-tooltip-label" fill="#555">${fmtNum(maxS*i/4,0)}</text>`;
+  }
+  let bars='', labels='', dots='', hover='';
+  const step = Math.max(1, Math.ceil(rows.length/14));
+  const linePts = [];
+  rows.forEach((r,i)=>{
+    const past = r.month < nowM, cur = r.month === nowM;
+    const fill = past ? '#9aa0a6' : '#E30613';
+    const bh = r.value/maxV*ih;
+    const tip = `${monthLabel(r.month)}${past?' (overdue)':''}\nMarket value: ${fmtMoney(r.value)}\n# Splints: ${fmtNum(r.splints,0)}\n# Assets: ${r.assets.length}\nCumulative: ${fmtMoney(r.cumValue)} · ${fmtNum(r.cumSplints,0)} Splints`;
+    if (r.value>0) bars += `<rect x="${(xc(i)-bw/2).toFixed(1)}" y="${yv(r.value).toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" fill="${fill}" opacity="${past?0.55:0.8}"/>`;
+    linePts.push(`${xc(i).toFixed(1)},${ys(r.splints).toFixed(1)}`);
+    if (r.splints>0) dots += `<circle cx="${xc(i).toFixed(1)}" cy="${ys(r.splints).toFixed(1)}" r="3" fill="#1a1a1a"/>`;
+    if (i%step===0 || i===rows.length-1 || cur) labels += `<text x="${xc(i).toFixed(1)}" y="${h-padB+16}" text-anchor="middle" class="chart-tooltip-label" ${cur?'font-weight="700"':''} transform="rotate(-35 ${xc(i).toFixed(1)} ${h-padB+16})">${monthLabel(r.month)}</text>`;
+    hover += `<rect x="${(padL+slot*i).toFixed(1)}" y="${padT}" width="${slot.toFixed(1)}" height="${ih}" fill="transparent"><title>${escapeHtml(tip)}</title></rect>`;
+  });
+  const ci = rows.findIndex(r=>r.month===nowM);
+  const todayLine = ci>=0 ? `<line x1="${xc(ci).toFixed(1)}" y1="${padT}" x2="${xc(ci).toFixed(1)}" y2="${padT+ih}" stroke="#1a1a1a" stroke-dasharray="4 3"/><text x="${xc(ci).toFixed(1)}" y="${padT-6}" text-anchor="middle" class="chart-tooltip-label" font-weight="700">Today</text>` : '';
+  return `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" preserveAspectRatio="xMidYMid meet">
+    ${grid}${bars}${todayLine}
+    <polyline points="${linePts.join(' ')}" fill="none" stroke="#1a1a1a" stroke-width="1.5" opacity="0.7"/>
+    ${dots}${labels}${hover}
+    <text x="14" y="${padT+ih/2}" transform="rotate(-90 14 ${padT+ih/2})" text-anchor="middle" class="chart-tooltip-label">Market value (EUR)</text>
+    <text x="${w-10}" y="${padT+ih/2}" transform="rotate(90 ${w-10} ${padT+ih/2})" text-anchor="middle" class="chart-tooltip-label"># Splints</text>
+  </svg>
+  <div class="hint" style="padding:0 0 8px 4px;"><span style="color:#E30613">■</span> market value (upcoming) · <span style="color:#9aa0a6">■</span> overdue (mean exit month already passed) · <span>●─</span> # Splints</div>`;
+}
+function renderTimeline(){
+  const {rows, noWindow, nowM} = computeTimelineData();
+  const totV = rows.reduce((s,r)=>s+r.value,0), totS = rows.reduce((s,r)=>s+r.splints,0);
+  const od = rows.filter(r=>r.month<nowM), up = rows.filter(r=>r.month>=nowM);
+  const odV = od.reduce((s,r)=>s+r.value,0), odS = od.reduce((s,r)=>s+r.splints,0);
+  const peak = rows.slice().sort((a,b)=>b.value-a.value)[0];
+  document.getElementById('tl-kpis').innerHTML = `
+    <div class="card kpi"><div class="label">Held with exit window</div><div class="value">${fmtMoney(totV,'EUR',0)}</div><div class="delta">${fmtNum(totS,0)} Splints</div></div>
+    <div class="card kpi"><div class="label">Overdue (mean exit passed)</div><div class="value">${fmtMoney(odV,'EUR',0)}</div><div class="delta">${fmtNum(odS,0)} Splints</div></div>
+    <div class="card kpi"><div class="label">Upcoming</div><div class="value">${fmtMoney(totV-odV,'EUR',0)}</div><div class="delta">${fmtNum(totS-odS,0)} Splints</div></div>
+    <div class="card kpi"><div class="label">Peak month</div><div class="value">${peak?monthLabel(peak.month):'—'}</div><div class="delta">${peak?fmtMoney(peak.value,'EUR',0)+' · '+fmtNum(peak.splints,0)+' Splints':''}${noWindow.count?' · '+noWindow.count+' held without horizon data':''}</div></div>`;
+  document.getElementById('tl-chart-card').innerHTML = svgTimelineChart(rows, nowM);
+  const withData = rows.filter(r=>r.assets.length).slice().reverse().reverse();
+  document.getElementById('tl-table-hint').textContent = noWindow.count ? `${noWindow.count} held assets without release date/horizon are excluded (${fmtMoney(noWindow.value,'EUR',0)})` : '';
+  document.querySelector('#tl-table tbody').innerHTML = withData.map(r => `
+    <tr${r.month<nowM?' style="opacity:.7"':''}>
+      <td class="mono">${monthLabel(r.month)}${r.month<nowM?' <span class="hint">(overdue)</span>':''}</td>
+      <td class="num">${r.assets.length}</td>
+      <td class="num">${fmtNum(r.splints,0)}</td>
+      <td class="num">${fmtMoney(r.value)}</td>
+      <td class="num">${fmtMoney(r.cumValue)}</td>
+      <td class="num">${fmtNum(r.cumSplints,0)}</td>
+      <td>${r.assets.map(a=>assetLinkHTML(a.id,a.name)).join(', ')}</td>
+    </tr>`).join('') || `<tr><td colspan="7" class="hint">No data.</td></tr>`;
+}
+
 // ---------------------------------------------------------------- HEADER --
 function updateHeaderStatus(){
   const el = document.getElementById('header-status');
@@ -2440,6 +2570,7 @@ function renderAll(){
   renderPerformance();
   renderPrices();
   renderValuation();
+  renderTimeline();
 }
 
 // ---------------------------------------------------------------- EVENTS --
