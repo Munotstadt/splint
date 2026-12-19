@@ -6,7 +6,6 @@
 <title>Splint Tracker — Munotstadt</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
   :root{
     --red:#E30613;
@@ -105,7 +104,8 @@
     margin:28px 0 12px;
   }
   .section-title h2{font-size:18px;}
-  .section-title .hint{font-size:12px; color:var(--ink-soft); font-family:'IBM Plex Mono',monospace;}
+  .section-title .hint{font-size:12px; color:var(--ink-soft); font-family:'IBM Plex Mono',monospace; margin-left:auto; text-align:right;}
+  .section-title .csv-export-btn{margin-left:14px; padding:5px 12px; font-size:12px; align-self:center; white-space:nowrap;}
   .section-title:first-child{margin-top:0;}
 
   /* ---------- Tables ---------- */
@@ -293,7 +293,6 @@
           <button data-filter="sold">Sold</button>
           <button data-filter="all">All</button>
         </div>
-        <button class="btn ghost" id="cat-xlsx-btn">Excel export</button>
       </div>
       <div class="table-wrap">
         <table id="category-table">
@@ -329,7 +328,6 @@
         <h2>Cash Flow and Performance</h2>
         <span class="hint">Monthly investments, exits/sales, net cash flow, unrealized and realized return · newest first</span>
       </div>
-      <div class="toolbar"><button class="btn ghost" id="cashflow-xlsx-btn">Excel export</button></div>
       <div class="table-wrap">
         <table id="cashflow-table">
           <thead><tr><th>Month</th><th class="num">Investments</th><th class="num">Exits/Sales</th><th class="num">Net Cash Flow</th><th class="num">Unrealized Return</th><th class="num">Realized Return</th></tr></thead>
@@ -354,7 +352,6 @@
         <button data-filter="sold">Sold</button>
       </div>
       <select id="portfolio-category-filter"><option value="">All categories</option></select>
-      <button class="btn ghost" id="portfolio-csv-btn" title="CSV of the currently filtered list, incl. details">CSV report</button>
     </div>
     <div class="table-wrap">
       <table id="portfolio-table">
@@ -400,7 +397,6 @@
         <option value="Marketplace sale">Marketplace sale</option>
         <option value="Exit sale">Exit sale</option>
       </select>
-      <button class="btn ghost" id="tx-csv-btn" title="CSV of the currently filtered list, incl. details">CSV report</button>
     </div>
     <div class="table-wrap">
       <table id="tx-table">
@@ -865,21 +861,8 @@ function toCSV(headers, rows){
 }
 function downloadCSVReport(filename, headers, rows){
   // UTF-8 BOM so Excel opens umlauts/special characters correctly
-  const blob = new Blob(['\uFEFF' + toCSV(headers, rows)], {type:'text/csv;charset=utf-8;'});
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = filename;
-  document.body.appendChild(a); a.click(); document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
-function downloadXLSX(filename, sheetName, headers, rows){
-  // rows: array of arrays (numbers stay numeric)
-  const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
-  ws['!cols'] = headers.map(h => ({wch: Math.max(12, String(h).length + 2)}));
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, sheetName);
-  const buf = XLSX.write(wb, {bookType:'xlsx', type:'array'});
-  const blob = new Blob([buf], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+  const csv = [headers, ...rows].map(r => r.map(csvEscape).join(',')).join('\r\n'); // rows are arrays
+  const blob = new Blob(['\uFEFF' + csv], {type:'text/csv;charset=utf-8;'});
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url; a.download = filename;
@@ -2746,35 +2729,83 @@ async function handleFxRateInputChange(e){
 document.querySelector('#tx-table tbody').addEventListener('change', handleFxRateInputChange);
 document.querySelector('#sec-tx-table tbody').addEventListener('change', handleFxRateInputChange);
 
-document.getElementById('tx-csv-btn').addEventListener('click', () => {
-  const headers = ['Transaction ID','Date','Type','Asset ID','Asset','Category','Subcategory','Splints','Currency','Amount','Price per Splint','Fees','Day1Profit','FX Rate (CHF)','Value CHF','Receipt'];
-  const rows = lastTxReportRows.map(r => {
-    const m = DB.master[r.assetId] || {};
-    return {
-      'Transaction ID': r.id, 'Date': r.dateDMY, 'Type': r.type, 'Asset ID': r.assetId, 'Asset': r.assetName,
-      'Category': m.category || '', 'Subcategory': m.subCategory || '',
-      'Splints': r.splints, 'Currency': r.currency, 'Amount': r.amount, 'Price per Splint': r.pricePerSplint,
-      'Fees': r.fees, 'Day1Profit': r.day1Profit, 'FX Rate (CHF)': r.priceChf, 'Value CHF': r.valueChf === null ? '' : r.valueChf.toFixed(2),
-      'Receipt': r.confirmation || '',
-    };
+
+// ---------------------------------------------------------------- CSV EXPORT (unified) --
+// Every main table gets one "CSV export" button at the right end of its section title.
+// Portfolio, Transactions, By Category and Cash Flow export detailed data; all other tables
+// export what is shown (cleaned: numbers without thousands separators/currency).
+const r2 = v => (v === null || v === undefined || v === '' || isNaN(v)) ? '' : Number(v).toFixed(2);
+function cleanCellText(t){
+  t = String(t).replace(/\s+/g,' ').trim().replace(/[↑↓]$/,'').trim();
+  const m = t.match(/^[+−-]?[\d'’]+(?:\.\d+)?(?: ?(?:[A-Z]{3}|%|y))?$/);
+  if (!m) return t;
+  return t.replace(/ ?(?:[A-Z]{3}|%|y)$/,'').replace(/['’]/g,'').replace(/^\+/,'').replace('−','-');
+}
+function domTableExport(tableId){
+  const tbl = document.getElementById(tableId);
+  const headers = Array.from(tbl.querySelectorAll('thead th')).map(th => cleanCellText(th.textContent));
+  const rows = [];
+  tbl.querySelectorAll('tbody tr, tfoot tr').forEach(tr => {
+    const tds = Array.from(tr.children);
+    if (!tds.length || tds.some(td => td.colSpan > 1)) return;
+    rows.push(tds.map(td => { const inp = td.querySelector('input'); return cleanCellText(inp ? inp.value : td.textContent); }));
   });
-  downloadCSVReport(`splint_transactions_${reportStamp()}.csv`, headers, rows);
-  log(`CSV report exported: ${rows.length} transactions.`);
-});
-document.getElementById('portfolio-csv-btn').addEventListener('click', () => {
-  const headers = ['Asset ID','Security','Status','Category','Subcategory','Splints','Value','Cost','Return abs.','Return rel. %','IRR p.a. %','eROI %','eROI vs IRR %','1st Buy','Exit/Sale','Holding Period (y)','Horizon'];
-  const r2 = v => (v === null || v === undefined || v === '' || isNaN(v)) ? '' : Number(v).toFixed(2);
-  const rows = lastPortfolioReportRows.map(r => ({
-    'Asset ID': r.id, 'Security': r.name, 'Status': r.held ? 'Held' : 'Sold',
-    'Category': r.category || '', 'Subcategory': r.subCategory || '',
-    'Splints': r2(r.splints), 'Value': r2(r.value), 'Cost': r2(r.cost), 'Return abs.': r2(r.returnAbs),
-    'Return rel. %': r2(r.returnRel), 'IRR p.a. %': r.irr === null ? '' : (r.irr*100).toFixed(2),
-    'eROI %': r2(r.eroi), 'eROI vs IRR %': r2(r.eroiVsIrr),
-    '1st Buy': r.firstBuy ? isoToDMY(r.firstBuy) : '', 'Exit/Sale': r.exitDate ? isoToDMY(r.exitDate) : '',
-    'Holding Period (y)': r2(r.holdingPeriod), 'Horizon': r.held && r.targetExitYear !== null ? r.targetExitYear : '',
-  }));
-  downloadCSVReport(`splint_portfolio_${reportStamp()}.csv`, headers, rows);
-  log(`CSV report exported: ${rows.length} assets.`);
+  return {headers, rows};
+}
+const CSV_EXPORTS = {
+  'portfolio-table': {name: 'portfolio', build: () => {
+    const headers = ['Asset ID','Security','Status','Category','Subcategory','Splints','Value','Cost','Return abs.','Return rel. %','IRR p.a. %','eROI %','eROI vs IRR %','1st Buy','Exit/Sale','Holding Period (y)','Horizon'];
+    const rows = lastPortfolioReportRows.map(r => [r.id, r.name, r.held ? 'Held' : 'Sold', r.category || '', r.subCategory || '',
+      r2(r.splints), r2(r.value), r2(r.cost), r2(r.returnAbs), r2(r.returnRel), r.irr === null ? '' : (r.irr*100).toFixed(2),
+      r2(r.eroi), r2(r.eroiVsIrr), r.firstBuy ? isoToDMY(r.firstBuy) : '', r.exitDate ? isoToDMY(r.exitDate) : '',
+      r2(r.holdingPeriod), r.held && r.targetExitYear !== null ? r.targetExitYear : '']);
+    return {headers, rows};
+  }},
+  'tx-table': {name: 'transactions', build: () => {
+    const headers = ['Transaction ID','Date','Type','Asset ID','Asset','Category','Subcategory','Splints','Currency','Amount','Price per Splint','Fees','Day1Profit','FX Rate (CHF)','Value CHF','Receipt'];
+    const rows = lastTxReportRows.map(r => { const m = DB.master[r.assetId] || {};
+      return [r.id, r.dateDMY, r.type, r.assetId, r.assetName, m.category || '', m.subCategory || '', r.splints, r.currency, r.amount, r.pricePerSplint,
+        r.fees, r.day1Profit, r.priceChf === null ? '' : r.priceChf, r.valueChf === null ? '' : r.valueChf.toFixed(2), r.confirmation || '']; });
+    return {headers, rows};
+  }},
+  'category-table': {name: () => 'by_category_' + dashCatFilter, build: () => {
+    const headers = ['Category','Splints','Value','Cost','Return','Return %','IRR p.a. %'];
+    const rows = lastCatRows.map(r => [r.cat, r2(r.splints), r2(r.value), r2(r.cost), r2(r.ret), r2(r.retPct), r.irr === null ? '' : (r.irr*100).toFixed(2)]);
+    if (lastCatTotal) rows.push(['Total', r2(lastCatTotal.splints), r2(lastCatTotal.value), r2(lastCatTotal.cost), r2(lastCatTotal.ret), r2(lastCatTotal.retPct), lastCatTotal.irr === null ? '' : (lastCatTotal.irr*100).toFixed(2)]);
+    return {headers, rows};
+  }},
+  'cashflow-table': {name: 'cashflow', build: () => {
+    const headers = ['Month','Investments','Exits/Sales','Net Cash Flow','Unrealized Return','Realized Return'];
+    const rows = lastCashflowRows.map(r => [r.month, r2(r.inv), r2(r.exits), r2(r.net), r2(r.unreal), r2(r.real)]);
+    const T = lastCashflowRows.reduce((a,r)=>({inv:a.inv+r.inv, exits:a.exits+r.exits, net:a.net+r.net, unreal:a.unreal+(r.unreal||0), real:a.real+r.real}), {inv:0,exits:0,net:0,unreal:0,real:0});
+    rows.push(['Total', r2(T.inv), r2(T.exits), r2(T.net), r2(T.unreal), r2(T.real)]);
+    return {headers, rows};
+  }},
+  'top-positions-table': {name: 'top_positions'},
+  'recent-tx-table': {name: 'recent_transactions'},
+  'perf-table': {name: 'performance'},
+  'prices-table': {name: 'prices'},
+  'valuation-table': {name: 'valuation'},
+  'tl-table': {name: 'timeline'},
+};
+Object.keys(CSV_EXPORTS).forEach(tableId => {
+  const tbl = document.getElementById(tableId);
+  if (!tbl) return;
+  let el = tbl.closest('.table-wrap') || tbl;
+  while (el && !(el.classList && el.classList.contains('section-title'))) el = el.previousElementSibling;
+  if (!el) return;
+  const btn = document.createElement('button');
+  btn.className = 'btn ghost csv-export-btn';
+  btn.textContent = 'CSV export';
+  btn.title = 'Download this table as CSV';
+  btn.addEventListener('click', () => {
+    const def = CSV_EXPORTS[tableId];
+    const {headers, rows} = def.build ? def.build() : domTableExport(tableId);
+    const name = typeof def.name === 'function' ? def.name() : def.name;
+    downloadCSVReport(`splint_${name}_${reportStamp()}.csv`, headers, rows);
+    log(`CSV export: ${name} (${rows.length} rows).`);
+  });
+  el.appendChild(btn);
 });
 
 document.getElementById('portfolio-chart-card').addEventListener('click', (e) => {
@@ -2801,23 +2832,6 @@ document.querySelectorAll('#cat-filter-nav button').forEach(btn => {
     dashCatFilter = btn.dataset.filter;
     renderDashboard();
   });
-});
-document.getElementById('cat-xlsx-btn').addEventListener('click', () => {
-  const rnd = v => (v === null || v === undefined || isNaN(v)) ? null : Math.round(v*100)/100;
-  const headers = ['Category','Splints','Value','Cost','Return','Return %','IRR p.a. %'];
-  const rows = lastCatRows.map(r => [r.cat, rnd(r.splints), rnd(r.value), rnd(r.cost), rnd(r.ret), rnd(r.retPct), r.irr===null?null:rnd(r.irr*100)]);
-  if (lastCatTotal) rows.push(['Total', rnd(lastCatTotal.splints), rnd(lastCatTotal.value), rnd(lastCatTotal.cost), rnd(lastCatTotal.ret), rnd(lastCatTotal.retPct), lastCatTotal.irr===null?null:rnd(lastCatTotal.irr*100)]);
-  downloadXLSX(`splint_by_category_${dashCatFilter}_${reportStamp()}.xlsx`, 'By Category', headers, rows);
-  log(`Excel export: By Category (${dashCatFilter}).`);
-});
-document.getElementById('cashflow-xlsx-btn').addEventListener('click', () => {
-  const rnd = v => (v === null || v === undefined || isNaN(v)) ? null : Math.round(v*100)/100;
-  const headers = ['Month','Investments','Exits/Sales','Net Cash Flow','Unrealized Return','Realized Return'];
-  const rows = lastCashflowRows.map(r => [r.month, rnd(r.inv), rnd(r.exits), rnd(r.net), rnd(r.unreal), rnd(r.real)]);
-  const T = lastCashflowRows.reduce((a,r)=>({inv:a.inv+r.inv, exits:a.exits+r.exits, net:a.net+r.net, unreal:a.unreal+(r.unreal||0), real:a.real+r.real}), {inv:0,exits:0,net:0,unreal:0,real:0});
-  rows.push(['Total', rnd(T.inv), rnd(T.exits), rnd(T.net), rnd(T.unreal), rnd(T.real)]);
-  downloadXLSX(`splint_cashflow_${reportStamp()}.xlsx`, 'Cash Flow', headers, rows);
-  log('Excel export: Cash Flow and Performance.');
 });
 
 // Kursverlauf: tap a point/bar to inspect its exact value (touch-friendly alternative to hover tooltips)
