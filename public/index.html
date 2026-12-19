@@ -6,6 +6,7 @@
 <title>Splint Tracker — Munotstadt</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
   :root{
     --red:#E30613;
@@ -278,18 +279,27 @@
 
       <div class="section-title">
         <h2>Portfolio Value Over Time</h2>
-        <span class="hint">Quantity at month-end × price at month-end · cost basis · cumulative realized result · number of splints held (outer left axis)</span>
+        <span class="hint">Quantity at month-end × price at month-end · cost basis · cumulative realized result · number of splints held (right axis) · tap the chart for values</span>
       </div>
       <div class="card" id="portfolio-chart-card" style="padding:18px 18px 10px;"></div>
 
       <div class="section-title">
         <h2>By Category</h2>
-        <span class="hint">Currently held positions, grouped by category</span>
+        <span class="hint" id="cat-hint">Currently held positions, grouped by category</span>
+      </div>
+      <div class="toolbar">
+        <div class="pill-nav" id="cat-filter-nav">
+          <button data-filter="held" class="active">Held</button>
+          <button data-filter="sold">Sold</button>
+          <button data-filter="all">All</button>
+        </div>
+        <button class="btn ghost" id="cat-xlsx-btn">Excel export</button>
       </div>
       <div class="table-wrap">
         <table id="category-table">
           <thead><tr><th>Category</th><th class="num">Splints</th><th class="num">Value</th><th class="num">Cost</th><th class="num">Return</th><th class="num">IRR p.a.</th></tr></thead>
           <tbody></tbody>
+          <tfoot><tr id="category-total-row"></tr></tfoot>
         </table>
       </div>
 
@@ -319,10 +329,12 @@
         <h2>Cash Flow and Performance</h2>
         <span class="hint">Monthly investments, exits/sales, net cash flow, unrealized and realized return · newest first</span>
       </div>
+      <div class="toolbar"><button class="btn ghost" id="cashflow-xlsx-btn">Excel export</button></div>
       <div class="table-wrap">
         <table id="cashflow-table">
           <thead><tr><th>Month</th><th class="num">Investments</th><th class="num">Exits/Sales</th><th class="num">Net Cash Flow</th><th class="num">Unrealized Return</th><th class="num">Realized Return</th></tr></thead>
           <tbody></tbody>
+          <tfoot><tr id="cashflow-total-row"></tr></tfoot>
         </table>
       </div>
     </div>
@@ -860,6 +872,20 @@ function downloadCSVReport(filename, headers, rows){
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
   URL.revokeObjectURL(url);
 }
+function downloadXLSX(filename, sheetName, headers, rows){
+  // rows: array of arrays (numbers stay numeric)
+  const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+  ws['!cols'] = headers.map(h => ({wch: Math.max(12, String(h).length + 2)}));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, sheetName);
+  const buf = XLSX.write(wb, {bookType:'xlsx', type:'array'});
+  const blob = new Blob([buf], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
 function reportStamp(){ return new Date().toISOString().slice(0,10); }
 function downloadText(filename, content){
   const blob = new Blob([content], {type:'text/csv;charset=utf-8;'});
@@ -1262,7 +1288,22 @@ function computeKPIs(){
   const ledger = computeRealizedLedger();
   const realized = ledger.reduce((sum, e) => sum + e.gain, 0);
   const exitedCount = allAssetIds().filter(id => !isCurrentlyHeld(id) && DB.transactions.some(t=>t.assetId===id)).length;
-  return {currentValue, costBasis, unrealized, realized, total: unrealized+realized, splintsTotal, heldCount, exitedCount};
+  const exitedIds = allAssetIds().filter(id => !isCurrentlyHeld(id) && DB.transactions.some(t=>t.assetId===id));
+  const exitedIrr = exitedIds.length ? computePortfolioIRR(exitedIds) : null;
+  // average remaining years until the mean exit month (negative = overdue), held assets with horizon data only
+  const nowD = new Date(), exitYears = [];
+  let overdue = 0;
+  allAssetIds().forEach(id => {
+    if (!isCurrentlyHeld(id)) return;
+    const mo = computeMeanExitMonth(id);
+    if (!mo) return;
+    const [y,m] = mo.split('-').map(Number);
+    const yrs = (new Date(y, m-1, 15) - nowD) / (1000*60*60*24*365.25);
+    exitYears.push(yrs);
+    if (yrs < 0) overdue++;
+  });
+  const avgExitYears = exitYears.length ? exitYears.reduce((a,b)=>a+b,0)/exitYears.length : null;
+  return {currentValue, costBasis, unrealized, realized, total: unrealized+realized, splintsTotal, heldCount, exitedCount, exitedIrr, avgExitYears, exitAssets: exitYears.length, exitOverdue: overdue};
 }
 
 // Moving-average-cost ledger: walks every asset's transactions in date order, tracking a running
@@ -1660,7 +1701,7 @@ function svgMultiLineChart(series, opts={}){
   const w = opts.width || 900, h = opts.height || 260;
   const main = series.filter(s => s.axis !== 'splints');
   const spl = series.filter(s => s.axis === 'splints');
-  const padL = 58 + (spl.length ? 48 : 0), padR = 16, padT = 16, padB = 28;
+  const padL = 58, padR = 16 + (spl.length ? 52 : 0), padT = 16, padB = 28;
   const innerW = w - padL - padR, innerH = h - padT - padB;
   const points0 = series[0] ? series[0].points : [];
   if (!points0.length) return `<div class="empty-state" style="border:none;padding:30px;">Keine Kursdaten vorhanden.</div>`;
@@ -1683,14 +1724,15 @@ function svgMultiLineChart(series, opts={}){
     const sc = spl[0].color;
     for(let v = sx.min; v <= sx.max + 1e-9; v += sx.step){
       const yy = yOf(sx, v);
-      ticksY += `<text x="${padL-58}" y="${(yy+3).toFixed(1)}" text-anchor="end" class="chart-tooltip-label" style="fill:${sc}">${fmtK(v)}</text>`;
+      ticksY += `<text x="${w-padR+8}" y="${(yy+3).toFixed(1)}" text-anchor="start" class="chart-tooltip-label" style="fill:${sc}">${fmtK(v)}</text>`;
     }
-    ticksY += `<text x="${padL-58}" y="${padT-5}" text-anchor="end" class="chart-tooltip-label" style="fill:${sc}" font-weight="600">Splints</text>`;
+    ticksY += `<text x="${w-padR+8}" y="${padT-5}" text-anchor="start" class="chart-tooltip-label" style="fill:${sc};font-weight:600">Splints</text>`;
   }
   let labelsX = '';
   const step = Math.max(1, Math.ceil(n/8));
   points0.forEach((p,i)=>{
-    if (i % step === 0 || i === n-1){
+    // regular labels, but drop one that would collide with the (always shown) last label
+    if ((i % step === 0 && (n-1-i) >= step*0.7) || i === n-1){
       labelsX += `<text x="${x(i).toFixed(1)}" y="${h-8}" text-anchor="middle" class="chart-tooltip-label">${p.label}</text>`;
     }
   });
@@ -1711,12 +1753,15 @@ function svgMultiLineChart(series, opts={}){
       `<span style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink-soft);"><span style="width:10px;height:10px;border-radius:2px;background:${s.color};display:inline-block;"></span>${escapeHtml(s.name)}</span>`
     ).join('') + `</div>`;
   }
-  return `${legend}<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" preserveAspectRatio="xMidYMid meet">
+  const interactive = !!opts.interactive;
+  return `${legend}<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" preserveAspectRatio="xMidYMid meet" data-w="${w}" data-padl="${padL}" data-innerw="${innerW}" data-n="${n}"${interactive?' style="cursor:pointer;touch-action:manipulation;"':''}>
     ${ticksY}
     ${linesSvg}
     ${labelsX}
-  </svg>`;
+    ${interactive ? `<line id="chart-cursor" x1="0" x2="0" y1="${padT}" y2="${padT+innerH}" stroke="#111" stroke-width="1" stroke-dasharray="3 3" style="display:none"/>` : ''}
+  </svg>${interactive ? `<div id="chart-readout" class="hint mono" style="margin-top:6px;min-height:18px;">Tap the chart to see the values of a month</div>` : ''}`;
 }
+let dashChartSeries = [];
 
 // ---------------------------------------------------------------- RENDER: DASHBOARD --
 // Portfolio value & cost history: for each month, use the quantity actually held AT THAT
@@ -1744,6 +1789,10 @@ function computePortfolioValueCostByMonth(){
   });
 }
 
+let dashCatFilter = 'held';
+let lastCatRows = [];
+let lastCatTotal = null;
+let lastCashflowRows = [];
 function renderDashboard(){
   const hasData = DB.transactions.length || Object.keys(DB.holdings).length;
   document.getElementById('dashboard-empty').style.display = hasData ? 'none' : '';
@@ -1774,7 +1823,7 @@ function renderDashboard(){
     <div class="card kpi">
       <div class="label">Realized Performance</div>
       <div class="value" style="color:${signColor(k.realized)}">${fmtMoney(k.realized)}</div>
-      <div class="delta">${k.exitedCount} fully exited assets</div>
+      <div class="delta">${k.exitedCount} exits${k.exitedIrr===null?'':` · IRR ${fmtPct(k.exitedIrr*100,1)} p.a.`}</div>
     </div>
     <div class="card kpi">
       <div class="label">Portfolio IRR p.a.</div>
@@ -1785,6 +1834,16 @@ function renderDashboard(){
       <div class="label">Average Holding Period</div>
       <div class="value">${avgHoldingPeriod===null?'—':fmtNum(avgHoldingPeriod,1)+'y'}</div>
       <div class="delta">Across ${holdingPeriods.length} assets, held &amp; sold</div>
+    </div>
+    <div class="card kpi">
+      <div class="label">Splints Held</div>
+      <div class="value">${fmtNum(k.splintsTotal,0)}</div>
+      <div class="delta">${k.heldCount} assets · Ø ${k.heldCount?fmtNum(k.splintsTotal/k.heldCount,1):'—'} per asset</div>
+    </div>
+    <div class="card kpi">
+      <div class="label">Exit Timeline (Ø years)</div>
+      <div class="value">${k.avgExitYears===null?'—':fmtNum(k.avgExitYears,1)+'y'}</div>
+      <div class="delta">To mean exit · ${k.exitAssets} held assets${k.exitOverdue?` · ${k.exitOverdue} overdue`:''}</div>
     </div>
   `;
 
@@ -1798,39 +1857,48 @@ function renderDashboard(){
     value: realizedLedger.filter(e => e.dateISO.slice(0,7) <= r.month).reduce((sum, e) => sum + e.gain, 0),
   }));
   const splintPoints = monthlySeries.map(r => ({label: monthLabel(r.month), value: r.splints}));
-  document.getElementById('portfolio-chart-card').innerHTML = svgMultiLineChart([
+  dashChartSeries = [
     {name: 'Value', color: '#E30613', points: valuePoints},
     {name: 'Cost', color: '#94a3b8', points: costPoints},
     {name: 'Realized result (cumulative)', color: '#16a34a', points: realizedPoints},
-    {name: 'No. of Splints (left column)', color: '#2563eb', dash: '5 4', axis: 'splints', decimals: 0, points: splintPoints},
-  ]);
+    {name: 'No. of Splints (right axis)', color: '#2563eb', dash: '5 4', axis: 'splints', decimals: 0, points: splintPoints},
+  ];
+  document.getElementById('portfolio-chart-card').innerHTML = svgMultiLineChart(dashChartSeries, {interactive: true});
 
-  // by category
+  // by category — filter: held (open positions, unrealized), sold (fully exited), all (every asset, total invested)
   const allIds = allAssetIds();
   const heldIds = allIds.filter(isCurrentlyHeld); // today's holdings, used below for Top Positions
   const catMap = {};
   allIds.forEach(id => {
-    const pos = computeOpenPosition(id);
-    if (pos.qty <= 0.0001) return;
+    if (!DB.transactions.some(t => t.assetId === id)) return;
+    const held = isCurrentlyHeld(id);
+    if (dashCatFilter === 'held' && !held) return;
+    if (dashCatFilter === 'sold' && held) return;
     const cat = (DB.master[id] && DB.master[id].category) ? DB.master[id].category : 'Uncategorized';
     if (!catMap[cat]) catMap[cat] = [];
     catMap[cat].push(id);
   });
-  const catRows = Object.keys(catMap).map(cat => {
-    const ids = catMap[cat];
-    let value = 0, cost = 0, splints = 0;
-    ids.forEach(id => {
+  const catMetrics = id => {
+    if (dashCatFilter === 'held'){
       const pos = computeOpenPosition(id);
       const cp = currentPricePerSplint(id);
-      value += cp.price === null ? 0 : pos.qty * cp.price;
-      cost += pos.costBasis;
-      splints += pos.qty;
-    });
-    const ret = value - cost;
+      const value = cp.price === null ? 0 : pos.qty * cp.price;
+      return {value, cost: pos.costBasis, ret: value - pos.costBasis, splints: pos.qty};
+    }
+    const r = computePortfolioRow(id);
+    return {value: r.value, cost: r.cost, ret: r.returnAbs, splints: r.splints};
+  };
+  const catRows = Object.keys(catMap).map(cat => {
+    const ids = catMap[cat];
+    let value = 0, cost = 0, splints = 0, ret = 0;
+    ids.forEach(id => { const m = catMetrics(id); value += m.value; cost += m.cost; splints += m.splints; ret += m.ret; });
     const retPct = cost > 0 ? (ret/cost*100) : null;
     const irr = computePortfolioIRR(ids);
     return {cat, value, cost, ret, retPct, irr, splints};
-  }).sort((a,b)=>b.value-a.value);
+  }).sort((a,b)=>b.value-a.value || b.cost-a.cost);
+  lastCatRows = catRows;
+  document.getElementById('cat-hint').textContent = dashCatFilter === 'held' ? 'Currently held positions, grouped by category (cost = open-position cost basis)'
+    : (dashCatFilter === 'sold' ? 'Fully exited assets, grouped by category (cost = total invested, return = realized)' : 'All assets, grouped by category (cost = total invested)');
   document.querySelector('#category-table tbody').innerHTML = catRows.map(r => `
     <tr class="cat-row" data-category="${escapeHtml(r.cat)}" style="cursor:pointer;" title="Click to open Portfolio filtered by this category">
       <td>${escapeHtml(r.cat)}</td>
@@ -1840,7 +1908,20 @@ function renderDashboard(){
       <td class="num" style="color:${signColor(r.ret)}">${fmtMoney(r.ret)} (${r.retPct===null?'—':fmtPct(r.retPct)})</td>
       <td class="num" style="color:${signColor(r.irr)}">${r.irr===null?'—':fmtPct(r.irr*100)}</td>
     </tr>
-  `).join('') || `<tr><td colspan="6" class="hint">No open positions.</td></tr>`;
+  `).join('') || `<tr><td colspan="6" class="hint">No positions for this filter.</td></tr>`;
+  {
+    const tv = catRows.reduce((x,r)=>x+r.value,0), tc = catRows.reduce((x,r)=>x+r.cost,0), tr = catRows.reduce((x,r)=>x+r.ret,0), ts = catRows.reduce((x,r)=>x+r.splints,0);
+    const tp = tc > 0 ? tr/tc*100 : null;
+    const tirr = catRows.length ? computePortfolioIRR(Object.values(catMap).flat()) : null;
+    lastCatTotal = {splints: ts, value: tv, cost: tc, ret: tr, retPct: tp, irr: tirr};
+    document.getElementById('category-total-row').innerHTML = `
+      <td>Total</td>
+      <td class="num">${fmtNum(ts,0)}</td>
+      <td class="num">${fmtMoney(tv)}</td>
+      <td class="num">${fmtMoney(tc)}</td>
+      <td class="num" style="color:${signColor(tr)}">${fmtMoney(tr)} (${tp===null?'—':fmtPct(tp)})</td>
+      <td class="num" style="color:${signColor(tirr)}">${tirr===null?'—':fmtPct(tirr*100)}</td>`;
+  }
 
   // top positions
   const rows = heldIds.map(id => {
@@ -1901,6 +1982,20 @@ function renderCashFlow(months, valuePoints, costPoints){
     unrealizedByMonth[m] = now - prev;
   });
   const allMonths = Array.from(new Set([...months, ...Object.keys(invByMonth), ...Object.keys(exitByMonth)])).sort().reverse();
+  lastCashflowRows = allMonths.map(m => {
+    const inv = invByMonth[m] || 0, ext = exitByMonth[m] || 0;
+    return {month: m, inv, exits: -ext, net: inv - ext, unreal: unrealizedByMonth[m], real: realizedByMonth[m] || 0};
+  });
+  {
+    const T = lastCashflowRows.reduce((a,r)=>({inv:a.inv+r.inv, exits:a.exits+r.exits, net:a.net+r.net, unreal:a.unreal+(r.unreal||0), real:a.real+r.real}), {inv:0,exits:0,net:0,unreal:0,real:0});
+    document.getElementById('cashflow-total-row').innerHTML = `
+      <td>Total</td>
+      <td class="num" style="color:${signColor(T.inv)}">${fmtMoney(T.inv)}</td>
+      <td class="num" style="color:${signColor(T.exits)}">${fmtMoney(T.exits)}</td>
+      <td class="num" style="color:${signColor(T.net)}">${fmtMoney(T.net)}</td>
+      <td class="num" style="color:${signColor(T.unreal)}">${fmtMoney(T.unreal)}</td>
+      <td class="num" style="color:${signColor(T.real)}">${fmtMoney(T.real)}</td>`;
+  }
   document.querySelector('#cashflow-table tbody').innerHTML = allMonths.map(m => {
     const inv = invByMonth[m] || 0;
     const ext = exitByMonth[m] || 0;
@@ -2680,6 +2775,49 @@ document.getElementById('portfolio-csv-btn').addEventListener('click', () => {
   }));
   downloadCSVReport(`splint_portfolio_${reportStamp()}.csv`, headers, rows);
   log(`CSV report exported: ${rows.length} assets.`);
+});
+
+document.getElementById('portfolio-chart-card').addEventListener('click', (e) => {
+  const svg = e.target.closest('svg[data-n]');
+  const readout = document.getElementById('chart-readout');
+  if (!svg || !readout || !dashChartSeries.length) return;
+  const rect = svg.getBoundingClientRect();
+  const w = parseFloat(svg.dataset.w), padL = parseFloat(svg.dataset.padl), innerW = parseFloat(svg.dataset.innerw), n = parseInt(svg.dataset.n,10);
+  const vx = (e.clientX - rect.left) * (w / rect.width);
+  const idx = Math.max(0, Math.min(n-1, n===1 ? 0 : Math.round((vx - padL) / innerW * (n-1))));
+  const cx = padL + (n===1 ? innerW/2 : idx/(n-1)*innerW);
+  const cur = svg.querySelector('#chart-cursor');
+  if (cur){ cur.setAttribute('x1', cx); cur.setAttribute('x2', cx); cur.style.display = ''; }
+  const label = dashChartSeries[0].points[idx].label;
+  readout.innerHTML = `<strong>${label}</strong> · ` + dashChartSeries.map(sr =>
+    `<span style="color:${sr.color}">${escapeHtml(sr.name.replace(/ \(.*\)/,''))}</span>: ${sr.axis==='splints' ? fmtNum(sr.points[idx].value,0) : fmtMoney(sr.points[idx].value, 'EUR', 0)}`
+  ).join(' · ');
+});
+
+document.querySelectorAll('#cat-filter-nav button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#cat-filter-nav button').forEach(b=>b.classList.remove('active'));
+    btn.classList.add('active');
+    dashCatFilter = btn.dataset.filter;
+    renderDashboard();
+  });
+});
+document.getElementById('cat-xlsx-btn').addEventListener('click', () => {
+  const rnd = v => (v === null || v === undefined || isNaN(v)) ? null : Math.round(v*100)/100;
+  const headers = ['Category','Splints','Value','Cost','Return','Return %','IRR p.a. %'];
+  const rows = lastCatRows.map(r => [r.cat, rnd(r.splints), rnd(r.value), rnd(r.cost), rnd(r.ret), rnd(r.retPct), r.irr===null?null:rnd(r.irr*100)]);
+  if (lastCatTotal) rows.push(['Total', rnd(lastCatTotal.splints), rnd(lastCatTotal.value), rnd(lastCatTotal.cost), rnd(lastCatTotal.ret), rnd(lastCatTotal.retPct), lastCatTotal.irr===null?null:rnd(lastCatTotal.irr*100)]);
+  downloadXLSX(`splint_by_category_${dashCatFilter}_${reportStamp()}.xlsx`, 'By Category', headers, rows);
+  log(`Excel export: By Category (${dashCatFilter}).`);
+});
+document.getElementById('cashflow-xlsx-btn').addEventListener('click', () => {
+  const rnd = v => (v === null || v === undefined || isNaN(v)) ? null : Math.round(v*100)/100;
+  const headers = ['Month','Investments','Exits/Sales','Net Cash Flow','Unrealized Return','Realized Return'];
+  const rows = lastCashflowRows.map(r => [r.month, rnd(r.inv), rnd(r.exits), rnd(r.net), rnd(r.unreal), rnd(r.real)]);
+  const T = lastCashflowRows.reduce((a,r)=>({inv:a.inv+r.inv, exits:a.exits+r.exits, net:a.net+r.net, unreal:a.unreal+(r.unreal||0), real:a.real+r.real}), {inv:0,exits:0,net:0,unreal:0,real:0});
+  rows.push(['Total', rnd(T.inv), rnd(T.exits), rnd(T.net), rnd(T.unreal), rnd(T.real)]);
+  downloadXLSX(`splint_cashflow_${reportStamp()}.xlsx`, 'Cash Flow', headers, rows);
+  log('Excel export: Cash Flow and Performance.');
 });
 
 // Kursverlauf: tap a point/bar to inspect its exact value (touch-friendly alternative to hover tooltips)
